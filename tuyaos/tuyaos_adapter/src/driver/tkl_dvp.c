@@ -62,6 +62,9 @@ typedef struct
 #endif
     uint8_t sequence;
     uint8_t is_i_frame_flag;
+    uint8_t force_idr;      // an IDR was asked for out of band, apply at the next boundary
+    uint32_t pend_imb_bits; // non-zero arms a pending quality change
+    uint32_t pend_pmb_bits;
 } ENCODER_MANAGE_T;
 
 typedef struct
@@ -166,7 +169,6 @@ static OPERATE_RET __dvp_config_param_check(DVP_MODULE_MANAGE_T *dvp_mgmt)
     ret = __ty_output_mode_to_bk_work_mode(output_mode, &(dvp_mgmt->cur_work_mode));
     if (ret)
         return OPRT_NOT_SUPPORTED;
-
 
     if (output_mode == TUYA_CAMERA_OUTPUT_YUV422
         || output_mode == TUYA_CAMERA_OUTPUT_JPEG_YUV422_BOTH
@@ -660,13 +662,27 @@ static void __dvp_h264_eof_handler(DVP_MODULE_MANAGE_T *dvp_mgmt)
 
     coder_manage->is_i_frame_flag = (coder_manage->sequence == 1) ? true : false;
 
-#if (CONFIG_H264_GOP_START_IDR_FRAME)
-    if (coder_manage->sequence == H264_GOP_FRAME_CNT)
+    // A quality change and an out of band IDR both have to land between frames.
+    // This handler runs in the dvp task once an encode has finished; whoever
+    // asked for either does not, so the request is only recorded there.
+    if (coder_manage->pend_imb_bits != 0)
     {
+        bk_h264_set_quality(coder_manage->pend_imb_bits, coder_manage->pend_pmb_bits);
+        coder_manage->pend_imb_bits = 0;
+    }
+
+#if (CONFIG_H264_GOP_START_IDR_FRAME)
+    if (coder_manage->sequence == H264_GOP_FRAME_CNT || coder_manage->force_idr)
+#else
+    if (coder_manage->force_idr)
+#endif
+    {
+        // The reset makes the next frame an IDR, and sequence 0 makes the
+        // handler label it as one.
         bk_h264_soft_reset();
         coder_manage->sequence = 0;
+        coder_manage->force_idr = 0;
     }
-#endif
 
     if (real_length > CONFIG_H264_FRAME_SIZE - 0x20)
     {
@@ -1352,5 +1368,68 @@ OPERATE_RET tkl_dvp_stop()
         return OPRT_COM_ERROR;
 
     g_dvp_module_manage.output_enable = false;
+    return OPRT_OK;
+}
+
+/*
+ * Bit budget per macroblock, the only rate knob this encoder exposes. Measured
+ * on hardware: 480x480 at 20 fps with a 30 frame GOP encodes to about 1.1 Mbps
+ * at (160, 58), and the response either side is close enough to linear to
+ * scale from - the outer loop measures the link and corrects anyway, so the
+ * calibration only has to land in the right neighbourhood.
+ */
+#define DVP_H264_IMB_REF 160u
+#define DVP_H264_PMB_REF 58u
+#define DVP_H264_PMB_MIN 10u
+#define DVP_H264_PMB_MAX 200u
+
+OPERATE_RET tkl_dvp_set_bitrate(uint32_t kbps)
+{
+    DVP_MODULE_MANAGE_T *dvp_mgmt = &g_dvp_module_manage;
+    TUYA_DVP_CFG_T *dvp_cfg = &(dvp_mgmt->dvp_cfg);
+    ENCODER_MANAGE_T *coder_manage = &(dvp_mgmt->encoder_manage);
+    uint32_t mbs, gop, fps, imb, pmb;
+    uint64_t num, den;
+
+    if (kbps == 0)
+        return OPRT_INVALID_PARM;
+
+    if (dvp_mgmt->drv_stat != DVP_DRV_TURN_ON || dvp_mgmt->cur_work_mode != H264_MODE)
+        return OPRT_NOT_SUPPORTED;
+
+    fps = dvp_cfg->fps ? dvp_cfg->fps : 20;
+    gop = H264_GOP_FRAME_CNT;
+    mbs = ((dvp_cfg->width + 15) / 16) * ((dvp_cfg->height + 15) / 16);
+    if (mbs == 0 || gop == 0)
+        return OPRT_COM_ERROR;
+
+    // Bits a GOP may spend, split over one I frame and gop-1 P frames holding
+    // the reference I:P ratio.
+    num = (uint64_t)kbps * 1000ull * (uint64_t)gop * (uint64_t)DVP_H264_PMB_REF;
+    den = (uint64_t)fps * (uint64_t)mbs * (uint64_t)(DVP_H264_IMB_REF + DVP_H264_PMB_REF * (gop - 1));
+    pmb = (uint32_t)(num / den);
+
+    if (pmb < DVP_H264_PMB_MIN)
+        pmb = DVP_H264_PMB_MIN;
+    if (pmb > DVP_H264_PMB_MAX)
+        pmb = DVP_H264_PMB_MAX;
+    imb = pmb * DVP_H264_IMB_REF / DVP_H264_PMB_REF;
+
+    // pmb first: a non-zero imb is what arms the pending change for the task.
+    coder_manage->pend_pmb_bits = pmb;
+    coder_manage->pend_imb_bits = imb;
+
+    return OPRT_OK;
+}
+
+OPERATE_RET tkl_dvp_request_i_frame(void)
+{
+    DVP_MODULE_MANAGE_T *dvp_mgmt = &g_dvp_module_manage;
+
+    if (dvp_mgmt->drv_stat != DVP_DRV_TURN_ON || dvp_mgmt->cur_work_mode != H264_MODE)
+        return OPRT_NOT_SUPPORTED;
+
+    dvp_mgmt->encoder_manage.force_idr = 1;
+
     return OPRT_OK;
 }

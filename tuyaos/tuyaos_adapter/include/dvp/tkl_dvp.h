@@ -46,6 +46,28 @@ OPERATE_RET tkl_dvp_start(void);
  */
 OPERATE_RET tkl_dvp_stop(void);
 
+/**
+ * @brief tkl_dvp_set_bitrate
+ *
+ * Move the hardware encoder's target bitrate. Only meaningful in H264 mode.
+ * Applied on the next frame boundary, not inside the frame being encoded.
+ *
+ * @param[in] kbps: target bitrate
+ *
+ * @return OPRT_OK on success. Others on error, please refer to tuya_error_code.h
+ */
+OPERATE_RET tkl_dvp_set_bitrate(uint32_t kbps);
+
+/**
+ * @brief tkl_dvp_request_i_frame
+ *
+ * Ask for the next encoded frame to be an IDR instead of waiting out the GOP.
+ * Only meaningful in H264 mode.
+ *
+ * @return OPRT_OK on success. Others on error, please refer to tuya_error_code.h
+ */
+OPERATE_RET tkl_dvp_request_i_frame(void);
+
 #ifdef __cplusplus
 }
 #endif /* __cplusplus */
